@@ -102,8 +102,8 @@ impl Channels {
                 format!("{what}. List fewer channels in FREDD_ITC_CHANNELS, or split them over two fredd services")
             } else if !self.itc.is_empty() {
                 format!(
-                "{what}. Set FREDD_SAMPLE_RATE to {} for this fredd, or remove the line: that is the default for itc \
-                 (other rates must be a multiple of 48000). Or list fewer channels in FREDD_ITC_CHANNELS",
+                "{what}. Set FREDD_SAMPLE_RATE to {} for this fredd, or remove the line: that is the default for itc. \
+                 Or list fewer channels in FREDD_ITC_CHANNELS",
                 itc::DEFAULT_RATE
             )
             } else {

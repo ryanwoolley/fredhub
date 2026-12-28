@@ -489,9 +489,18 @@ fn itc_stands_alone_and_needs_iq() {
     assert!(!ok && err.contains("fredd of its own"), "{err}");
     let (ok, err) = run("itc", "iqfile:/dev/null", &["--dpu", "452925000"]);
     assert!(!ok && err.contains("fredd of its own"), "{err}");
-    // 1.024 MS/s is not a multiple of 48 kS/s
-    let (ok, err) = run("itc", "iqfile:/dev/null", &["--sample-rate", "1024000"]);
+    // A single channel fits at 1.024 MS/s, so this tests the rate check
+    // instead of failing earlier when choosing a center for the default list.
+    let (ok, err) = run(
+        "itc",
+        "iqfile:/dev/null",
+        &["--sample-rate", "1024000", "--itc-channels", "220437500"],
+    );
     assert!(!ok && err.contains("multiple of 48000"), "{err}");
+    for rate in ["2500000", "5000000", "10000000"] {
+        let (ok, err) = run("itc", "iqfile:/dev/null:cs16", &["--sample-rate", rate]);
+        assert!(ok, "{rate}: {err}");
+    }
     // an explicit center is never moved; the automatic one follows the channels
     let far = ["--itc-channels", "219000000", "--center", "221056250"];
     let (ok, err) = run("itc", "iqfile:/dev/null", &far);

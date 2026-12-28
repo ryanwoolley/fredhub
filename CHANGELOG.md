@@ -12,6 +12,7 @@ changed setting) and **Update** (something to do). Entries use the file names an
 ## [Unreleased]
 
 ### Added
+- fredd can decode ITC directly at 2.5, 5 and 10 MS/s. The default is still 2.4 MS/s.
 - **Setting:** fredd can send its messages to an MQTT broker, for Home Assistant, Node-RED and similar programs. Add `mqtt:HOST:PORT` to `FREDD_OUTPUT`.
   Each type of message has its own topic, for example `fredd/eot`. `FREDD_MQTT_USER`, `FREDD_MQTT_PASSWORD` and `FREDD_MQTT_TOPIC` are optional.
   There is no TLS: use a broker in your own network. See `docs/use-the-data.md`.

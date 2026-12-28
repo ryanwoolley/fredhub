@@ -117,7 +117,8 @@ struct Args {
     #[arg(long, env = "FREDD_CENTER")]
     center: Option<u32>,
 
-    /// SDR sample rate (IQ inputs). Default 960000; for ITC 2400000 (a multiple of 48000).
+    /// SDR sample rate (IQ inputs). Default 960000, or 2400000 for ITC.
+    /// ITC accepts multiples of 48000 and 2500000, 5000000 or 10000000.
     #[arg(long, env = "FREDD_SAMPLE_RATE")]
     sample_rate: Option<u32>,
 

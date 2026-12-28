@@ -90,7 +90,7 @@ fn two_stage_delay(input_rate: f64, decim: usize) -> isize {
 }
 
 /// Inverse FFT size per channel: one block gives this many 48 kS/s samples, of which the first
-/// `overlap / decim` are discarded. The filter spans about 104 output samples at any input rate
+/// `discard` are discarded. The filter spans about 104 output samples at any input rate
 /// (its length grows with the rate), so 384 keeps about 73% of each block.
 const BLOCK_OUT: usize = 384;
 
@@ -107,13 +107,12 @@ struct FftChan {
 
 /// Overlap-save FFT channelizer: one forward FFT of the wideband input per block, then for each
 /// channel the bins around its offset times the low-pass response, folded to 48 kS/s, and one
-/// small inverse FFT. Mathematically the same as mixing each channel to 0 Hz, filtering with the
-/// FIR low-pass and keeping every `decim`-th sample (the folding drops only what the filter
-/// already took 70 dB down).
+/// small inverse FFT. This mixes each channel to 0 Hz, applies its FIR low-pass response
+/// and evaluates the result on the 48 kS/s time grid.
 pub struct FftBank {
     n: usize,
     m: usize,
-    decim: usize,
+    discard: usize,
     overlap: usize,
     /// Filter response for bins -m/2..m/2 (index k mod m), scaled by 1/n.
     h: Vec<Cf>,
@@ -126,8 +125,8 @@ pub struct FftBank {
     work: Vec<Cf>,
     scratch: Vec<Cf>,
     chans: Vec<FftChan>,
-    /// Filter length (taps at the input rate).
-    taps: usize,
+    /// Filter delay in wideband samples, possibly fractional.
+    delay: f64,
 }
 
 impl FftBank {
@@ -183,7 +182,7 @@ impl FftBank {
         let mut bank = FftBank {
             n,
             m,
-            decim,
+            discard: overlap / decim,
             overlap,
             h,
             fwd,
@@ -193,7 +192,7 @@ impl FftBank {
             work: vec![Cf::default(); n],
             scratch: vec![Cf::default(); scratch_len],
             chans: Vec::new(),
-            taps: taps.len(),
+            delay: (taps.len() - 1) as f64 / 2.0,
         };
         for &off in offsets_hz {
             bank.add(off, input_rate);
@@ -207,7 +206,7 @@ impl FftBank {
         let bin_hz = input_rate / self.n as f64;
         let bin = (offset_hz / bin_hz).round() as i64;
         let r = offset_hz - bin as f64 * bin_hz;
-        let w = -std::f64::consts::TAU * r * self.decim as f64 / input_rate;
+        let w = -std::f64::consts::TAU * r * self.ratio() / input_rate;
         self.chans.push(FftChan {
             bin,
             resid: (r != 0.0).then_some(((1.0, 0.0), (w.cos(), w.sin()))),
@@ -217,17 +216,70 @@ impl FftBank {
 
     /// Index of the next output sample of every channel, counted from the start of the input.
     fn next_output(&self) -> u64 {
-        ((self.start + self.overlap as i64) / self.decim as i64) as u64
+        // Count whole FFT hops, including when an input/output ratio is
+        // fractional. Partial input in buf has not produced output yet.
+        let consumed = (self.start + self.overlap as i64) as u64;
+        let hops = consumed / (self.n - self.overlap) as u64;
+        hops * (self.m - self.discard) as u64
+    }
+
+    // ItcBank can handle a fractional ratio. The public FftBank and Ddc
+    // constructors still promise an integer decimation factor.
+    fn for_itc(input_rate: f64) -> Result<Self, String> {
+        if ![2_500_000.0, 5_000_000.0, 10_000_000.0].contains(&input_rate) {
+            return Self::new(input_rate, &[]).map_err(|_| {
+                format!("ITC needs a multiple of 48000 S/s or 2.5, 5 or 10 MS/s (got {input_rate})")
+            });
+        }
+        // The 8 ms window gives identical 125 Hz bins at all four rates. Reuse the
+        // 2.4 MS/s prototype's 384 complex gains, including 52.5 output samples
+        // of delay. Only the 1/N normalization of these gains changes.
+        let rate = input_rate as usize;
+        let mut bank = Self::new(2_400_000.0, &[])?;
+        let n = rate / 125;
+        // Discard 108 ticks to cover the full prototype (105 ticks), rounded
+        // up to a multiple of 12. Both the input and output hops are integers.
+        let discard = 108;
+        if bank.m != 384
+            || bank.n != 19_200
+            || bank.discard > discard
+            || (discard * n) % bank.m != 0
+        {
+            return Err("incompatible reference channelizer grid".into());
+        }
+        for gain in &mut bank.h {
+            *gain *= bank.n as f32 / n as f32;
+        }
+        bank.delay *= n as f64 / bank.n as f64;
+        bank.n = n;
+        bank.discard = discard;
+        bank.overlap = n * discard / bank.m;
+        bank.start = -(bank.overlap as i64);
+        bank.buf.resize(bank.overlap, Cf::default());
+        bank.work.resize(n, Cf::default());
+        bank.fwd = rustfft::FftPlanner::<f32>::new().plan_fft_forward(n);
+        bank.scratch.resize(
+            bank.fwd
+                .get_inplace_scratch_len()
+                .max(bank.inv.get_inplace_scratch_len()),
+            Cf::default(),
+        );
+        Ok(bank)
     }
 
     /// Input samples per output sample.
     pub fn decim(&self) -> usize {
-        self.decim
+        debug_assert_eq!(self.n % self.m, 0);
+        self.n / self.m
+    }
+
+    fn ratio(&self) -> f64 {
+        self.n as f64 / self.m as f64
     }
 
     /// Output sample j represents input sample `j * decim - delay` (filter group delay).
     pub fn delay(&self) -> f64 {
-        (self.taps - 1) as f64 / 2.0
+        self.delay
     }
 
     /// Append each channel's new 48 kS/s samples to `out[channel]`.
@@ -249,7 +301,7 @@ impl FftBank {
         self.work.copy_from_slice(&self.buf);
         self.fwd
             .process_with_scratch(&mut self.work, &mut self.scratch);
-        let keep_from = self.overlap / self.decim;
+        let keep_from = self.discard;
         for (c, o) in self.chans.iter_mut().zip(out.iter_mut()) {
             for k in 0..m {
                 let kk = if k < m / 2 { k } else { k - m };
@@ -663,6 +715,7 @@ pub struct ItcBank {
 impl ItcBank {
     /// `channels_hz`: channel centres; `center_hz`: the capture's centre (after any frequency
     /// correction done by the SDR). `gate`: None decodes every sample.
+    /// `input_rate` must be a multiple of 48 kS/s or 2.5, 5 or 10 MS/s.
     pub fn new(
         input_rate: f64,
         center_hz: f64,
@@ -672,7 +725,7 @@ impl ItcBank {
         let mut bank = ItcBank {
             out48: Vec::new(),
             chans: Vec::new(),
-            fft: FftBank::new(input_rate, &[])?,
+            fft: FftBank::for_itc(input_rate)?,
             input_rate,
             center_hz,
             gate,
@@ -715,7 +768,7 @@ impl ItcBank {
     }
 
     fn convert(fft: &FftBank, c: &Channel, ci: usize, p: ItcPacket, out: &mut Vec<WidePacket>) {
-        let input = ((c.first + p.sample) as f64 * fft.decim() as f64 - fft.delay()).max(0.0);
+        let input = ((c.first + p.sample) as f64 * fft.ratio() - fft.delay()).max(0.0);
         out.push(WidePacket {
             channel: ci,
             channel_hz: c.freq_hz,
@@ -1050,7 +1103,121 @@ mod tests {
     }
 
     #[test]
-    fn rates_that_are_not_a_multiple_of_48k_are_refused() {
+    fn adding_a_channel_preserves_fractional_hop_timestamps() {
+        for rate in [2_500_000.0, 5_000_000.0, 10_000_000.0] {
+            let offset = 712_500.0;
+            let mut bank = FftBank::for_itc(rate).unwrap();
+            bank.add(offset, rate);
+            let hop = bank.n - bank.overlap;
+            let iq: Vec<_> = (0..5 * hop)
+                .map(|i| {
+                    let a = std::f64::consts::TAU * (offset - 1_111.) * i as f64 / rate;
+                    C32 {
+                        re: a.cos() as f32,
+                        im: a.sin() as f32,
+                    }
+                })
+                .collect();
+            let mut out = [Vec::new(), Vec::new()];
+            let split = 2 * hop + hop / 3;
+            bank.process(&iq[..split], &mut out[..1]);
+            assert_eq!(bank.next_output(), 2 * 276);
+            bank.add(offset, rate);
+            bank.process(&iq[split..], &mut out);
+            assert_eq!(bank.next_output(), 5 * 276);
+            assert_eq!(out[0].len(), 5 * 276);
+            assert_eq!(out[0][2 * 276..], out[1][..]);
+        }
+    }
+
+    #[test]
+    fn fractional_hops_keep_time_amplitude_and_phase() {
+        use std::f64::consts::TAU;
+        for rate in [2_500_000.0, 5_000_000.0, 10_000_000.0] {
+            // Test the outer channel of the original allocation and an offset
+            // outside the 2.4 MS/s span. Both have a residual frequency.
+            for offset in [-1_037_517.0, rate / 2.0 - 37_463.0] {
+                let mut bank = FftBank::for_itc(rate).unwrap();
+                bank.add(offset, rate);
+                let hop = bank.n - bank.overlap;
+                assert_eq!(hop * 48_000, 276 * rate as usize);
+                assert!((bank.delay() / bank.ratio() - 52.5).abs() < 1e-10);
+                let tone = 8_333.0;
+                let iq: Vec<_> = (0..hop * 7)
+                    .map(|i| {
+                        let a = TAU * (offset + tone) * i as f64 / rate;
+                        C32 {
+                            re: a.cos() as f32,
+                            im: a.sin() as f32,
+                        }
+                    })
+                    .collect();
+                let mut out = [Vec::new()];
+                for chunk in iq.chunks(7777) {
+                    bank.process(chunk, &mut out);
+                }
+                assert_eq!(out[0].len(), 276 * 7);
+                // The residual oscillator is applied after filtering.
+                let residual = offset - (offset / 125.0).round() * 125.0;
+                for (j, v) in out[0].iter().enumerate().skip(108) {
+                    let a = TAU * (tone * j as f64 - (tone + residual) * 52.5) / 48_000.;
+                    let err = (a.cos() - v.re as f64).hypot(a.sin() - v.im as f64);
+                    assert!(
+                        err < 0.001,
+                        "rate {rate} offset {offset} tick {j} error {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_rates_decode_a_burst_on_a_late_channel() {
+        let center = 221_050_000.0;
+        let freq = 219_837_500; // outside the original 2.4 MS/s capture
+        let payload: Vec<_> = (0..17u8).collect();
+        let iq = modulate(&packet_bits(0x70, &payload), Mode::FR, 0.0);
+        for rate in [2_500_000usize, 5_000_000, 10_000_000] {
+            // Start after the gate warmup. Use a sample-and-hold source
+            // independent of the FFT channelizer to generate the burst.
+            let start = 3 * rate / 10;
+            let mut wide = vec![C32::default(); 2 * rate / 5];
+            let len = (iq.len() as u64 * rate as u64 / 48_000) as usize;
+            let burst = &mut wide[start..start + len];
+            for (i, z) in burst.iter_mut().enumerate() {
+                *z = iq[(i as u64 * 48_000 / rate as u64) as usize];
+            }
+            shift(burst, freq as f64 - center, rate as f64, start as u64);
+            for gate in [None, Some(GateConfig::default())] {
+                let mut bank = ItcBank::new(rate as f64, center, &[], gate).unwrap();
+                let mut out = Vec::new();
+                let split = rate / 25;
+                bank.process(&wide[..split], &mut out);
+                bank.add_channel(freq).unwrap();
+                for chunk in wide[split..].chunks(65_536) {
+                    bank.process(chunk, &mut out);
+                }
+                bank.finish(&mut out);
+                out.retain(|p| p.packet.ok);
+                assert_eq!(out.len(), 1, "{rate} {gate:?}: {out:?}");
+                let p = &out[0];
+                assert_eq!(p.channel_hz, freq);
+                assert_eq!(p.packet.payload(), payload.as_slice());
+                // modulate starts the sync 72 symbols into the burst.
+                let t = p.sample as f64 / rate as f64;
+                let expected = 0.3 + 72.0 / Mode::FR.symbol_rate();
+                assert!(
+                    (t - expected).abs() < 0.0003,
+                    "{rate} {gate:?}: {t} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_rates_are_refused() {
+        assert!(Ddc::new(2_500_000.0, 0.0).is_err());
+        assert!(ItcBank::new(1_024_000.0, 221e6, &[], None).is_err());
         assert!(Ddc::new(1_024_000.0, 0.0).is_err());
         assert!(Ddc::new(1_536_000.0, 100_000.0).is_ok());
         assert!(ItcBank::new(RATE, 221e6, &[223_000_000], None).is_err());

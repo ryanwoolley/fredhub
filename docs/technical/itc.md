@@ -158,20 +158,30 @@ The payload is never cut short: addresses start after about byte 28.
 
 `FREDD_PROTOCOLS=itc` runs `itc::wideband::ItcBank` on one IQ input. The defaults are:
 
-- **Sample rate:** 2.4 MS/s. It must be a multiple of 48 kS/s.
+- **Sample rate:** 2.4 MS/s. ITC accepts multiples of 48 kS/s and 2.5, 5 or 10 MS/s.
 - **Center:** 221.05625 MHz. It is automatic, so there is no need to set `FREDD_CENTER`. fredd selects another center if a channel of your own
   list would be missed or sit on it.
 - **Channels** (`FREDD_ITC_CHANNELS`): the nine channels 220.1125, 220.1375, 220.4125, 220.4375, 220.7125, 220.7375, 220.7625, 221.1125 and
   221.7625 MHz.
 
+For example, to replay a signed 16-bit IQ recording made at 5 MS/s, set its actual sample rate and center frequency.
+The channelizer converts the IQ directly to 48 kS/s per channel. Live inputs also need an SDR and driver that support the requested rate.
+
+```sh
+fredd --protocols itc -i iqfile:recording.iq:cs16 --center 221050000 --sample-rate 5000000
+```
+
 How it works:
 
 - **Channelizer**: one overlap-save FFT channelizer for all channels (`wideband::FftBank`).
-  - Each block of input (19,200 samples at 2.4 MS/s, 14,000 of them new) gets one forward FFT.
+  - Each block of input (19,200 samples at 2.4 MS/s, 13,950 of them new) gets one forward FFT.
   - For each channel, the 384 bins around its offset are multiplied by the low-pass response, folded to 48 kS/s and inverse-transformed (384
     points).
-  - The result is the same as these three steps: mix the channel to 0 Hz, filter it with a Kaiser FIR, and keep every 50th sample. The FIR is
+  - At 2.4 MS/s this is equivalent to three steps: mix the channel to 0 Hz, filter it with a Kaiser FIR, and keep every 50th sample. The FIR is
     flat to 11.5 kHz, 70 dB down from 13.5 kHz, and about -6 dB at 12.5 kHz, like the filter of the test recordings.
+  - At 2.5, 5 or 10 MS/s, the forward FFT uses 20,000, 40,000 or 80,000 points. All three give the same 125 Hz bins as at 2.4 MS/s.
+    This lets us reuse the filter response and its 52.5-sample delay at 48 kS/s. Discarding 108 samples after each inverse FFT leaves 276
+    new samples per channel, exactly 14,375, 28,750 or 57,500 input samples' worth of time.
   - A rotator at 48 kS/s finishes the offsets that are not on the 125 Hz bin grid.
 - **Gate** (`FREDD_ITC_GATE`, on by default): each 10 ms, fredd compares the channel power with a noise floor. The floor falls quickly and rises
   slowly while the gate is closed.
