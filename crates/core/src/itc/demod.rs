@@ -135,6 +135,71 @@ impl Demod {
     }
 
     fn interpolate(&mut self, input: &[C32]) {
+        match (self.pre.len(), self.up) {
+            (PRE_TAPS_48K, 2) => self.interpolate_block::<2>(input),
+            (PRE_TAPS_48K, 4) => self.interpolate_block::<4>(input),
+            _ => self.interpolate_scalar(input),
+        }
+    }
+
+    /// Filter adjacent samples in parallel so each sum follows the scalar tap order.
+    fn interpolate_block<const UP: usize>(&mut self, input: &[C32]) {
+        const LANES: usize = 16;
+        const TILE: usize = 256;
+        const A: usize = PRE_TAPS_48K;
+        const B: usize = TAPS_PER_PHASE;
+
+        // Chronological samples with (tap count - 1) preceding samples.
+        // Visit the windows from newest to oldest so tap zero comes first.
+        #[inline(always)]
+        fn fir<const STEP: usize>(x: &[C32], taps: &[f32]) -> [C32; LANES] {
+            let mut sum = [C32::default(); LANES];
+            for (h, &t) in x.windows(LANES).rev().zip(taps.iter().step_by(STEP)) {
+                for i in 0..LANES {
+                    sum[i].re += t * h[i].re;
+                    sum[i].im += t * h[i].im;
+                }
+            }
+            sum
+        }
+
+        self.buf.reserve(input.len() * UP);
+        let mut raw = [C32::default(); A + TILE];
+        let mut filtered = [C32::default(); B + TILE];
+        raw[..A].copy_from_slice(&self.pre_hist);
+        raw[..A].reverse();
+        filtered[..B].copy_from_slice(&self.hist);
+        filtered[..B].reverse();
+        for part in input.chunks(TILE) {
+            let n = part.len();
+            raw[A..A + n].copy_from_slice(part);
+            for j in (0..n).step_by(LANES) {
+                let pre = fir::<1>(&raw[j + 1..j + A + LANES], &self.pre);
+                filtered[j + B..j + B + LANES].copy_from_slice(&pre);
+                let phases: [[C32; LANES]; UP] = std::array::from_fn(|p| {
+                    fir::<UP>(&filtered[j + 1..j + B + LANES], &self.taps[p..])
+                });
+                // The last tile may be short. Extra lanes affect neither
+                // the emitted stream nor history carried into the next call.
+                let mut out = [[C32::default(); UP]; LANES];
+                for (p, values) in phases.iter().enumerate() {
+                    for i in 0..LANES {
+                        out[i][p] = values[i];
+                    }
+                }
+                self.buf
+                    .extend_from_slice(out[..(n - j).min(LANES)].as_flattened());
+            }
+            raw.copy_within(n..n + A, 0);
+            filtered.copy_within(n..n + B, 0);
+        }
+        self.pre_hist.copy_from_slice(&raw[..A]);
+        self.pre_hist.reverse();
+        self.hist.copy_from_slice(&filtered[..B]);
+        self.hist.reverse();
+    }
+
+    fn interpolate_scalar(&mut self, input: &[C32]) {
         self.buf.reserve(input.len() * self.up);
         for &x in input {
             self.pre_hist.rotate_right(1);
@@ -179,14 +244,14 @@ impl Demod {
 
     pub fn process(&mut self, input: &[C32], out: &mut Vec<ItcPacket>) {
         self.interpolate(input);
-        self.scan(out, false);
+        self.scan::<true>(out, false);
     }
 
     pub fn finish(&mut self, out: &mut Vec<ItcPacket>) {
-        self.scan(out, true);
+        self.scan::<true>(out, true);
     }
 
-    fn scan(&mut self, out: &mut Vec<ItcPacket>, last: bool) {
+    fn scan<const GROUPED: bool>(&mut self, out: &mut Vec<ItcPacket>, last: bool) {
         loop {
             if let Some(k) = self.pending {
                 if !last && self.buf.len() <= self.need {
@@ -219,8 +284,18 @@ impl Demod {
             if self.pos >= self.buf.len() {
                 break;
             }
+            let ph = (self.base as usize + self.pos) % SPS;
+            // When phase 0 is next, scan complete groups of 12 phases together.
+            // Stop before a group with a possible hit. The ordinary per-sample
+            // step below then selects the first eligible hit in exactly the same
+            // order, leaving later phases untouched while a decode is pending.
+            if GROUPED && ph == 0 && self.buf.len() - self.pos >= SPS {
+                self.scan_groups();
+                if self.pos == self.buf.len() {
+                    break;
+                }
+            }
             let k = self.pos;
-            let ph = (self.base as usize + k) % SPS;
             self.regs[ph] = self.regs[ph] << 2 | dibit(self.z(k));
             self.pos += 1;
             if k >= self.quiet_until
@@ -231,6 +306,45 @@ impl Demod {
             }
         }
         self.trim();
+    }
+
+    fn scan_groups(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("popcnt") {
+            // SAFETY: both features have been checked on this host.
+            unsafe { self.scan_groups_x86() }
+            return;
+        }
+        self.scan_groups_inner();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,popcnt")]
+    unsafe fn scan_groups_x86(&mut self) {
+        self.scan_groups_inner();
+    }
+
+    #[inline(always)]
+    fn scan_groups_inner(&mut self) {
+        let start = self.pos;
+        let first = self.quiet_until.max(SPS * (SYNC_SYMS + 1));
+        let now = self.buf[start..].chunks_exact(SPS);
+        let prev = self.buf[start - SPS..].chunks_exact(SPS);
+        for (a, b) in now.zip(prev) {
+            let mut next = [0u64; SPS];
+            let mut hit = false;
+            for ph in 0..SPS {
+                let z = cmul_conj(a[ph], b[ph]);
+                let r = self.regs[ph] << 2 | dibit(z);
+                next[ph] = r;
+                hit |= (r ^ SYNC).count_ones() <= SYNC_MAX_ERRORS;
+            }
+            if hit && self.pos + SPS > first {
+                break;
+            }
+            self.regs = next;
+            self.pos += SPS;
+        }
     }
 
     fn trim(&mut self) {
@@ -465,8 +579,108 @@ fn decode_symbols(z: &[C32], len: usize) -> frame::Body {
 
 #[cfg(test)]
 mod tests {
+    use super::Demod;
     use crate::iq::C32;
     use crate::itc::{modulate, packet_bits, ItcReceiver, Mode};
+
+    fn noise(seed: &mut u32) -> C32 {
+        let mut draw = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 17;
+            *seed ^= *seed << 5;
+            *seed as i32 as f32 / 2_147_483_648.0
+        };
+        C32 {
+            re: draw(),
+            im: draw(),
+        }
+    }
+
+    #[test]
+    fn interpolation_matches_scalar_across_short_blocks() {
+        let mut seed = 12345;
+        for mode in [Mode::HR, Mode::FR] {
+            let mut slow = Demod::new(mode, 48_000.0);
+            let mut fast = Demod::new(mode, 48_000.0);
+            for n in [0, 1, 15, 16, 17, 49, 255, 256, 257, 1300, 2400, 3] {
+                let input: Vec<_> = (0..n).map(|_| noise(&mut seed)).collect();
+                slow.interpolate_scalar(&input);
+                fast.interpolate(&input);
+                for (s, f) in [
+                    (&slow.buf, &fast.buf),
+                    (&slow.hist, &fast.hist),
+                    (&slow.pre_hist, &fast.pre_hist),
+                ] {
+                    assert_eq!(s.len(), f.len());
+                    for (a, b) in s.iter().zip(f) {
+                        assert_eq!(a.re.to_bits(), b.re.to_bits());
+                        assert_eq!(a.im.to_bits(), b.im.to_bits());
+                    }
+                }
+                slow.buf.clear();
+                fast.buf.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_search_matches_scalar_across_packet_boundaries() {
+        let mut seed = 647;
+        for mode in [Mode::HR, Mode::FR] {
+            let mut slow = Demod::new(mode, 48_000.0);
+            let mut fast = Demod::new(mode, 48_000.0);
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for i in 0..24 {
+                let mut bits = packet_bits(0x70, &[i; 62]);
+                if i % 3 == 1 {
+                    // A good header followed by an uncorrectable body.
+                    for bit in &mut bits[128..320] {
+                        *bit ^= 1;
+                    }
+                }
+                let mut iq = modulate(&bits, mode, (i as f64 - 12.0) * 31.0);
+                for x in &mut iq {
+                    let z = noise(&mut seed);
+                    x.re += z.re * 0.15;
+                    x.im += z.im * 0.15;
+                }
+                if i == 23 {
+                    iq.truncate(iq.len() / 2);
+                }
+                for chunk in iq.chunks([13, 279, 997, 2000][i as usize % 4]) {
+                    slow.interpolate_scalar(chunk);
+                    slow.scan::<false>(&mut a, false);
+                    fast.process(chunk, &mut b);
+                    assert_eq!(a.len(), b.len());
+                    assert_eq!(slow.base, fast.base);
+                    assert_eq!(slow.pos, fast.pos);
+                    assert_eq!(slow.pending, fast.pending);
+                    assert_eq!(slow.need, fast.need);
+                    assert_eq!(slow.quiet_until, fast.quiet_until);
+                    assert_eq!(slow.regs, fast.regs);
+                }
+            }
+            assert!(fast.base > 0); // reached trim()
+            assert!(fast.pending.is_some());
+            slow.scan::<false>(&mut a, true);
+            fast.finish(&mut b);
+            assert!(a.iter().any(|p| p.ok));
+            assert!(a.iter().any(|p| !p.ok));
+            assert_eq!(a.len(), b.len());
+            for (p, q) in a.iter().zip(&b) {
+                assert_eq!(
+                    (p.sample, p.mode, p.ty, p.len, p.ok),
+                    (q.sample, q.mode, q.ty, q.len, q.ok)
+                );
+                assert_eq!(p.body, q.body);
+                assert_eq!(p.rs, q.rs);
+                assert_eq!(p.header_coded, q.header_coded);
+                assert_eq!(p.header_errors, q.header_errors);
+                assert_eq!(p.sync_errors, q.sync_errors);
+                assert_eq!(p.freq_offset_hz.to_bits(), q.freq_offset_hz.to_bits());
+            }
+        }
+    }
 
     /// Packets decoded of `n` sent in noise of this level, each with its own carrier offset.
     fn decoded(mode: Mode, noise: f32, n: u32) -> usize {
